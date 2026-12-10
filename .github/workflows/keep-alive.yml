@@ -3,38 +3,58 @@ name: Supabase Keep Alive
 on:
   schedule:
     # Executa a cada 3 dias às 04:00 UTC
+    # Nota: o GitHub desativa workflows agendados após 60 dias sem commits no repo
     - cron: '0 4 */3 * *'
   # Permite disparar manualmente pela aba Actions para testar
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
   ping:
     runs-on: ubuntu-latest
+    env:
+      SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
     steps:
-      - name: Ping Supabase API
+      - name: Query Supabase PostgREST (keep-alive no Postgres)
         run: |
-          SUPABASE_URL="${{ secrets.VITE_SUPABASE_URL }}"
-          SUPABASE_KEY="${{ secrets.VITE_SUPABASE_ANON_KEY }}"
-          
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "::error::Secrets VITE_SUPABASE_URL ou VITE_SUPABASE_ANON_KEY não configuradas em Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
           # Remove trailing slash se houver
           BASE_URL="${SUPABASE_URL%/}"
-          
-          echo "Realizando ping no Supabase Health ($BASE_URL/auth/v1/health)..."
-          
-          HTTP_RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" \
-            -X GET "$BASE_URL/auth/v1/health" \
+          ENDPOINT="$BASE_URL/rest/v1/receitas?select=id&limit=1"
+
+          echo "Consultando Supabase PostgREST ($ENDPOINT)..."
+
+          AUTH_HEADER=()
+          if [[ "$SUPABASE_KEY" == eyJ* ]]; then
+            AUTH_HEADER=(-H "Authorization: Bearer $SUPABASE_KEY")
+          fi
+
+          CURL_EXIT=0
+          HTTP_RESPONSE=$(curl -sS --max-time 30 -w "\nHTTP_STATUS:%{http_code}" \
+            -X GET "$ENDPOINT" \
             -H "apikey: $SUPABASE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_KEY")
-          
+            "${AUTH_HEADER[@]}" 2>&1) || CURL_EXIT=$?
+
+          if [ "$CURL_EXIT" -ne 0 ]; then
+            echo "::error::curl falhou com código $CURL_EXIT (ex: 6 = host não encontrado, 28 = timeout). Saída: $HTTP_RESPONSE"
+            exit "$CURL_EXIT"
+          fi
+
           HTTP_BODY=$(echo "$HTTP_RESPONSE" | sed -e '$d')
           HTTP_STATUS=$(echo "$HTTP_RESPONSE" | tail -n1 | sed -e 's/HTTP_STATUS://')
-          
+
           echo "HTTP Status: $HTTP_STATUS"
           echo "Response Body: $HTTP_BODY"
-          
-          if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 400 ]; then
-            echo "Supabase ativo com sucesso!"
+
+          if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
+            echo "Supabase ativo e respondendo queries no Postgres!"
           else
-            echo "Falha na comunicação ou projeto pausado."
+            echo "::error::Falha na comunicação ou projeto pausado. Status HTTP: $HTTP_STATUS"
             exit 1
           fi
